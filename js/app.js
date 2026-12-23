@@ -101,8 +101,15 @@
   // ---------- Ronda ----------
   let cur = null, curHole = 1;
   const active = () => S.db.rounds.find(r => r.open);
+  const roundLen = () => S.db.profile.lastLen === 18 ? 18 : 9;
+  const firstEmpty = r => (r.holes.find(h => !h.strokes) || r.holes[0]).n;
+  const lenSeg = () => `<div class="seg" role="group" aria-label="Cantidad de hoyos">${[9, 18].map(n => `<button type="button" data-len="${n}" class="${roundLen() === n ? 'on' : ''}" aria-pressed="${roundLen() === n}">${n} hoyos</button>`).join('')}</div>`;
+  function setLen(b) {
+    S.db.profile.lastLen = +b.dataset.len; S.save();
+    document.querySelectorAll('[data-len]').forEach(x => { const on = +x.dataset.len === roundLen(); x.classList.toggle('on', on); x.setAttribute('aria-pressed', on); });
+  }
   function newRound(dateStr) {
-    const holes = S.holes().map(h => ({ n: h.n, par: h.par, strokes: 0, putts: 0, gir: false, girAuto: true, fairway: null, pen: 0, sand: false }));
+    const holes = S.blankHoles(1, roundLen());
     const d = dateStr ? new Date(dateStr + 'T12:00') : new Date();
     cur = S.addRound({ date: d.toISOString(), kind: 'ronda', holes, open: true }); curHole = 1;
   }
@@ -126,7 +133,7 @@
   function undoShot(c) {
     const last = (c.shots || []).pop(); if (!last) return;
     const prev = c.shots[c.shots.length - 1];
-    if (prev && prev.sid) { S.db.shots = S.db.shots.filter(s => s.ref !== prev.sid); delete prev.dist; delete prev.sid; S.save(); }
+    if (prev && prev.sid) { S.delShotRef(prev.sid); delete prev.dist; delete prev.sid; }
     c.strokes = Math.max(0, (c.strokes || 0) - 1);
     if (last.club === 'Putter') c.putts = Math.max(0, (c.putts || 0) - 1);
     autoGir(c);
@@ -134,7 +141,7 @@
   function closeHole(c) { // último golpe sin medir: hasta el centro del green
     const last = (c.shots || []).slice(-1)[0];
     if (last && last.xy && last.club !== 'Putter' && last.dist == null) {
-      const g = S.holes().find(h => h.n === c.n).green;
+      const g = S.holeAt(c.n).green;
       last.dist = GEO.dist(last.xy, g); last.sid = S.uid();
       S.addShots([{ club: last.club, dist: last.dist, round: cur.id, hole: c.n, src: 'gps', date: new Date().toISOString(), ref: last.sid }]);
     }
@@ -145,16 +152,20 @@
     if (!cur) {
       const past = S.db.rounds.slice().reverse();
       el.innerHTML = `<h2>Ronda</h2><p class="mute">Cargá la tarjeta hoyo por hoyo mientras jugás, o después en casa.</p>
+        <div style="margin:14px 0 10px">${lenSeg()}</div>
         <div class="grid2"><button id="r-new">Empezar ronda ahora</button><button class="sec" id="r-later">Cargar una ronda pasada</button></div>
+        <p class="mute" id="cloudline">${esc(cloudLine())}</p>
         <h3>Rondas anteriores</h3><div class="list">${past.length ? past.map(r => { const t = r.holes.reduce((a, h) => a + h.strokes, 0), p = r.holes.reduce((a, h) => a + (h.strokes ? h.par : 0), 0);
-          return `<div class="card"><div><b>${new Date(r.date).toLocaleDateString('es-AR', { day: 'numeric', month: 'short', year: 'numeric' })}</b> ${r.demo ? '<span class="mute">(ejemplo)</span>' : ''}<br><span class="mute">${t} golpes · ${sign(t - p)} · ${r.holes.reduce((a, h) => a + (h.putts || 0), 0)} putts</span></div><div class="row" style="flex:none"><button class="sec" data-open="${r.id}">Abrir</button><button class="link" data-del="${r.id}">Borrar</button></div></div>`; }).join('') : '<p class="mute">Todavía no hay rondas.</p>'}</div>`;
+          return `<div class="card"><div><b>${new Date(r.date).toLocaleDateString('es-AR', { day: 'numeric', month: 'short', year: 'numeric' })}</b> ${r.demo ? '<span class="mute">(ejemplo)</span>' : ''}<br><span class="mute">${r.holes.filter(h => h.strokes).length} hoyos · ${t} golpes · ${sign(t - p)} · ${r.holes.reduce((a, h) => a + (h.putts || 0), 0)} putts</span></div><div class="row" style="flex:none"><button class="sec" data-open="${r.id}">Abrir</button><button class="link" data-del="${r.id}">Borrar</button></div></div>`; }).join('') : '<p class="mute">Todavía no hay rondas.</p>'}</div>`;
       return;
     }
-    const H = S.holes(), h = H.find(x => x.n === curHole), c = cur.holes.find(x => x.n === curHole), shots = c.shots || [];
+    const last = cur.holes.length; curHole = Math.min(curHole, last);
+    const h = S.holeAt(curHole), c = cur.holes.find(x => x.n === curHole), shots = c.shots || [];
     const tot = cur.holes.reduce((a, x) => a + x.strokes, 0), totPar = cur.holes.reduce((a, x) => a + (x.strokes ? x.par : 0), 0);
-    const club = curClub();
-    el.innerHTML = `<div class="row"><h2 style="margin:0">Hoyo ${h.n} · par ${h.par}</h2><div style="text-align:right;flex:none"><b>${tot}</b> <span class="mute">${tot ? (tot === totPar ? 'par' : (tot > totPar ? '+' : '') + (tot - totPar)) : ''}</span></div></div>
-      <div class="hscroll" style="padding:10px 0">${cur.holes.map(x => `<button class="hb ${x.n === curHole ? 'on' : ''}" data-go="${x.n}">${x.n}<small>${x.strokes || '·'}</small></button>`).join('')}</div>
+    const club = curClub(), part = (a, b) => cur.holes.reduce((s, x) => s + (x.n >= a && x.n <= b ? x.strokes : 0), 0) || '–';
+    el.innerHTML = `<div class="row"><h2 style="margin:0">Hoyo ${curHole} · par ${h.par}</h2><div style="text-align:right;flex:none"><b>${tot}</b> <span class="mute">${tot ? (tot === totPar ? 'par' : (tot > totPar ? '+' : '') + (tot - totPar)) : ''}</span></div></div>
+      ${last > 9 ? `<p class="mute">${curHole > 9 ? `Segunda vuelta: es el hoyo ${h.n} de la cancha. ` : ''}Ida ${part(1, 9)} · Vuelta ${part(10, 18)}</p>` : ''}
+      <div class="hscroll" id="holes" style="padding:10px 0">${cur.holes.map(x => `<button class="hb ${x.n === curHole ? 'on' : ''}" data-go="${x.n}">${x.n}<small>${x.strokes || '·'}</small></button>`).join('')}</div>
       <div class="card" data-gps="${h.n}">${gpsBlock(h)}</div>
       <button id="shot" class="shotbtn">Registrar golpe<small>${esc(club)} · golpe ${(c.strokes || 0) + 1}</small></button>
       <div class="hscroll clubs" id="clubs">${CLUBS.map(k => `<button class="hb ${k === club ? 'on' : ''}" data-club="${esc(k)}">${esc(k)}</button>`).join('')}</div>
@@ -169,9 +180,12 @@
         <label>Detalles</label>
         <div class="grid3"><button class="tog ${c.gir ? 'on' : ''}" data-tog="gir" aria-pressed="${!!c.gir}">Green en reg.</button><button class="tog ${c.sand ? 'on' : ''}" data-tog="sand" aria-pressed="${!!c.sand}">Bunker</button><button class="tog ${c.pen ? 'on' : ''}" data-inc="pen:1">Penalidad${c.pen ? ' ×' + c.pen : ''}</button></div>
       </details>
-      <div class="grid2"><button class="sec" id="prev" ${curHole === 1 ? 'disabled' : ''}>← ${curHole === 1 ? 'Anterior' : 'Hoyo ' + (curHole - 1)}</button>${curHole < 9 ? `<button class="sec" id="next">Hoyo ${curHole + 1} →</button>` : '<button class="sec" id="finish">Terminar ronda</button>'}</div>
+      <div class="grid2"><button class="sec" id="prev" ${curHole === 1 ? 'disabled' : ''}>← ${curHole === 1 ? 'Anterior' : 'Hoyo ' + (curHole - 1)}</button>${curHole < last ? `<button class="sec" id="next">Hoyo ${curHole + 1} →</button>` : '<button class="sec" id="finish">Terminar ronda</button>'}</div>
+      ${curHole === 9 && last === 9 ? '<button class="sec" id="more" style="width:100%;margin-top:10px">Seguir con otros 9 hoyos</button>' : ''}
+      ${last > 9 && curHole >= 9 && curHole < last ? '<button class="sec" id="finish" style="width:100%;margin-top:10px">Terminar la ronda acá</button>' : ''}
       <button class="link" id="cancel" style="margin-top:14px">Descartar esta ronda</button>`;
     if (openDetails) el.querySelector('details').open = true;
+    const chips = el.querySelector('#holes'), on = chips.querySelector('.on'); chips.scrollLeft = on.offsetLeft - chips.offsetLeft - (chips.clientWidth - on.offsetWidth) / 2;
     const sel = el.querySelector('#clubs .on'); if (sel) sel.scrollIntoView({ inline: 'center', block: 'nearest' });
   }
   let openDetails = false;
@@ -179,8 +193,9 @@
   $('#v-ronda').addEventListener('toggle', e => { if (e.target.tagName === 'DETAILS') openDetails = e.target.open; }, true);
   $('#v-ronda').addEventListener('click', e => {
     const t = e.target.closest('button'); if (!t) return;
+    if (t.dataset.len) return setLen(t);
     if (t.id === 'r-new') { newRound(); return renderRonda(); }
-    if (t.id === 'r-later') return openDlg(`<h2>Cargar ronda pasada</h2><label for="rd">Fecha</label><input id="rd" type="date" value="${today()}" max="${today()}"><div class="grid2" style="margin-top:14px"><button value="cancel" class="sec">Cancelar</button><button id="rd-ok">Empezar</button></div>`);
+    if (t.id === 'r-later') return openDlg(`<h2>Cargar ronda pasada</h2><label for="rd">Fecha</label><input id="rd" type="date" value="${today()}" max="${today()}"><label>Cantidad de hoyos</label>${lenSeg()}<div class="grid2" style="margin-top:14px"><button value="cancel" class="sec">Cancelar</button><button id="rd-ok">Empezar</button></div>`);
     if (t.dataset.del) return openDlg(`<h2>¿Borrar la ronda?</h2><p>No se puede deshacer.</p><div class="grid2"><button class="sec">Cancelar</button><button class="warn" data-delok="${t.dataset.del}">Borrar</button></div>`);
     if (t.dataset.open) { const r = S.db.rounds.find(x => x.id === t.dataset.open); r.open = true; S.updateRound(); curHole = 1; return renderRonda(); }
     const c = cur && cur.holes.find(x => x.n === curHole); if (!c) return;
@@ -196,6 +211,7 @@
       closeHole(c);
       if (t.id === 'next') curHole++; else { delete cur.open; S.updateRound(); go('progreso'); return; }
     }
+    if (t.id === 'more') { closeHole(c); cur.holes.push(...S.blankHoles(10, 18)); curHole = 10; }
     if (t.id === 'cancel') return openDlg(`<h2>¿Descartar la ronda?</h2><p>Se borra todo lo cargado en esta ronda.</p><div class="grid2"><button class="sec">Seguir jugando</button><button class="warn" data-delok="${cur.id}">Descartar</button></div>`);
     S.updateRound(); renderRonda();
   });
@@ -203,6 +219,7 @@
   // Botones dentro de los diálogos
   dlg.addEventListener('click', e => {
     const t = e.target.closest('button'); if (!t) return;
+    if (t.dataset.len) return setLen(t);
     if (t.id === 'rd-ok') { newRound($('#rd').value); dlg.close(); renderRonda(); }
     if (t.dataset.delok) { S.delRound(t.dataset.delok); dlg.close(); renderRonda(); }
     if (t.dataset.delp) { S.delPractice(t.dataset.delp); dlg.close(); renderPractica(); }
@@ -275,6 +292,51 @@
       <div class="card"><b>Cómo se calcula</b><p class="mute">Se mide qué tan lejos está cada área de lo típico para su hándicap y se ordenan de mayor a menor diferencia. El resto del tiempo (alrededor de 20%) conviene repartirlo entre lo que ya hace bien, para no perderlo.</p></div>`;
   }
 
+  // ---------- Copia en la nube ----------
+  const cloudLine = () => { const s = NUBE.status(); return s.on || s.lost ? s.text : ''; };
+  function cloudBlock() {
+    const s = NUBE.status();
+    return `<p class="mute" id="s-cloudtxt">${esc(s.text)}</p>` + (!NUBE.configured ? '' : s.on
+      ? `<div class="grid2"><button type="button" class="sec" id="s-sync">Guardar ahora</button><button type="button" class="link" id="s-out">Desconectar</button></div>`
+      : `<button type="button" class="sec" id="s-in" style="width:100%">Conectar</button>`);
+  }
+  function bindCloud() {
+    const on = (id, f) => { const b = $(id); if (b) b.onclick = f; };
+    on('#s-sync', () => NUBE.sync());
+    on('#s-in', loginDlg);
+    on('#s-out', () => { if (!$('#s-out').dataset.sure) { $('#s-out').dataset.sure = 1; $('#s-out').textContent = 'Tocá otra vez para desconectar'; return; } NUBE.logout(); });
+  }
+  function loginDlg() {
+    dlg.close();
+    openDlg(`<h2>Conectar la copia</h2><p class="mute">Se hace una sola vez por equipo. Si es un teléfono nuevo, al entrar aparecen las rondas guardadas.</p>
+      <label for="c-mail">Email</label><input id="c-mail" type="email" autocomplete="username" autocapitalize="off">
+      <label for="c-pass">Contraseña</label><input id="c-pass" type="password" autocomplete="current-password">
+      <p class="mute" id="c-msg" role="status"></p>
+      <div class="grid2"><button type="button" class="sec" id="c-no">Cancelar</button><button type="button" id="c-ok">Entrar</button></div>`);
+    const enter = async () => {
+      const mail = $('#c-mail').value.trim(), pass = $('#c-pass').value, say = t => { if ($('#c-msg')) $('#c-msg').textContent = t; };
+      if (!mail || !pass) return say('Completá el email y la contraseña.');
+      $('#c-ok').disabled = true; say('Conectando…');
+      try {
+        const r = await NUBE.login(mail, pass);
+        if ($('#c-msg')) dlg.close();
+        openDlg(r === 'ok' ? '<h2>Listo</h2><p>La copia en la nube quedó activada. Desde ahora se guarda sola.</p><button>Entendido</button>'
+          : '<h2>Conectado, falta copiar</h2><p>La cuenta es correcta, pero todavía no se pudo guardar en la nube. Se vuelve a intentar solo; en Ajustes se ve cómo va.</p><button>Entendido</button>');
+      } catch (e) {
+        if ($('#c-ok')) $('#c-ok').disabled = false;
+        say(/INVALID|NOT_FOUND|MISSING/.test(e.code) && !/API.key/i.test(e.code) ? 'El email o la contraseña no coinciden.' : /TOO_MANY/.test(e.code) ? 'Demasiados intentos. Esperá unos minutos.' : e.code === 'RED' ? 'No hay conexión. Probá con señal.' : 'No se pudo entrar (' + e.code + ').');
+      }
+    };
+    $('#c-ok').onclick = enter; $('#c-no').onclick = () => dlg.close();
+    $('#c-mail').onkeydown = $('#c-pass').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); enter(); } };
+  }
+  NUBE.onchange = () => {
+    const l = $('#cloudline'), b = $('#s-cloud'); if (l) l.textContent = cloudLine();
+    if (b) { b.innerHTML = cloudBlock(); bindCloud(); }
+  };
+  // Llegaron datos de otro equipo: se refresca la pantalla, salvo que esté escribiendo una práctica
+  NUBE.ondata = () => { if (view === 'cancha') { Course3D.drawHoles(S.holes(), selHole); renderCancha(); } else if (view !== 'practica') ({ ronda: renderRonda, progreso: renderProgreso, consejos: renderConsejos })[view](); };
+
   // ---------- Ajustes ----------
   $('#gear').onclick = () => {
     const p = S.db.profile;
@@ -284,15 +346,17 @@
       <h3>Importar de dispositivos</h3>
       <p class="mute">Launch monitor (Garmin R10, Rapsodo, Mevo, etc.) o reloj: exportá el archivo CSV y elegilo acá. Tiene que tener una columna de palo y una de distancia (carry o total).</p>
       <div class="row"><select id="s-csvu"><option value="m">CSV en metros</option><option value="yd">CSV en yardas</option></select><input id="s-csv" type="file" accept=".csv,.txt"></div>
-      <h3>Copia de seguridad</h3>
+      <h3>Copia en la nube</h3><div id="s-cloud">${cloudBlock()}</div>
+      <h3>Copia en un archivo</h3>
       <div class="grid2"><button type="button" class="sec" id="s-exp">Guardar copia</button><label class="btn sec" style="margin:0;text-align:center;color:var(--ink)">Restaurar copia<input id="s-imp" type="file" accept=".json" hidden></label></div>
       <h3>Datos de ejemplo</h3>
       <div class="grid2"><button type="button" class="sec" id="s-demo">Cargar ejemplo</button><button type="button" class="sec" id="s-clear">Quitar ejemplo</button></div>
       <p class="mute" id="s-msg"></p>
       <button style="width:100%;margin-top:12px" id="s-ok">Guardar ajustes</button>
       <p class="mute">Imagen satelital: Esri World Imagery. Relieve: AWS Terrain Tiles (Mapzen). Límite de la cancha: © OpenStreetMap.</p>`);
+    bindCloud();
     const msg = t => $('#s-msg').textContent = t;
-    $('#s-ok').onclick = () => { p.hcp = Math.max(0, Math.min(54, +$('#s-hcp').value || 18)); p.unit = $('#s-unit').value; S.save(); go(view); };
+    $('#s-ok').onclick = () => { const p = S.db.profile; p.hcp = Math.max(0, Math.min(54, +$('#s-hcp').value || 18)); p.unit = $('#s-unit').value; S.save(); go(view); };
     $('#s-demo').onclick = () => { S.seedDemo(); msg('Listo: 6 rondas, distancias y prácticas de ejemplo.'); };
     $('#s-clear').onclick = () => { S.clearDemo(); msg('Se quitaron los datos de ejemplo.'); };
     $('#s-exp').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([S.exportJSON()], { type: 'application/json' })); a.download = `golf-copia-${today()}.json`; a.click(); };
@@ -301,7 +365,7 @@
   };
 
   // ---------- Inicio ----------
-  if (S.db.rounds.some(r => r.open)) curHole = 1;
+  if (active()) curHole = firstEmpty(active()); // sigue donde quedó
   go('cancha');
   Course3D.init($('#map3d'), t => $('#mapstatus').textContent = t).catch(e => { $('#mapstatus').textContent = 'No se pudo abrir la vista 3D en este equipo.'; console.error(e); });
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');

@@ -1,15 +1,49 @@
-// Datos, estadísticas y motor de consejos. Todo queda guardado en el teléfono.
+// Datos, estadísticas y motor de consejos. Todo queda guardado en el teléfono; js/nube.js hace la copia en la nube.
 (function () {
   const KEY = 'golf.v1';
-  const blank = () => ({ rounds: [], practice: [], shots: [], holeEdits: {}, profile: { hcp: 18 } });
+  const blank = () => ({ rounds: [], practice: [], shots: [], holeEdits: {}, profile: { hcp: 18 }, deleted: {} });
   let db;
+  const fresh = !localStorage.getItem(KEY); // equipo sin datos: nuevo, o el teléfono los borró
   try { db = Object.assign(blank(), JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) { db = blank(); }
-  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) {} };
-  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const write = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) {} };
+  const save = () => { write(); if (STORE.onsave) STORE.onsave(); };
+  const byDate = (a, b) => new Date(a.date) - new Date(b.date);
+  const drop = (kind, list, gone) => list.filter(x => { if (!gone(x)) return true; if (!isDemo(x)) db.deleted[kind + '_' + x.id] = Date.now(); return false; });
+  const isDemo = x => x.demo || x.src === 'demo';
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 12);
+  // Versiones anteriores podían repetir una clave al importar muchos golpes juntos
+  { const seen = new Set(); db.shots.forEach(s => { if (!s.id || seen.has(s.id)) s.id = uid(); seen.add(s.id); }); }
 
   // Hoyos con las correcciones que haga el usuario
   function holes() {
     return COURSE.holes.map(h => Object.assign({}, h, db.holeEdits[h.n] || {}));
+  }
+
+  // La cancha tiene 9 hoyos: del 10 al 18 se juegan otra vez los mismos
+  const courseN = n => (n - 1) % COURSE.holes.length + 1;
+  const holeAt = n => holes().find(h => h.n === courseN(n));
+  const blankHoles = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => ({ n: from + i, par: holeAt(from + i).par, strokes: 0, putts: 0, gir: false, girAuto: true, fairway: null, pen: 0, sand: false }));
+
+  // ---------- Copia en la nube: cada dato con su clave ----------
+  const KIND = { r: 'rounds', p: 'practice', s: 'shots' };
+  const LOCAL = ['lastClub', 'lastArea', 'lastLen']; // elecciones de pantalla, propias de cada equipo
+  const meta = () => JSON.stringify({ profile: Object.fromEntries(Object.entries(db.profile).filter(([k]) => !LOCAL.includes(k)).sort()), holeEdits: db.holeEdits });
+  function cloudItems() {
+    const o = { meta: meta() };
+    Object.entries(KIND).forEach(([k, list]) => db[list].forEach(x => { if (x.id && !isDemo(x)) o[k + '_' + x.id] = JSON.stringify(x); }));
+    return o;
+  }
+  function cloudApply(key, json) { // json null = borrado en otro equipo
+    delete db.deleted[key];
+    if (key === 'meta') {
+      const d = JSON.parse(json); Object.assign(db.profile, d.profile); db.holeEdits = d.holeEdits || {};
+      return meta();
+    }
+    const list = db[KIND[key[0]]], id = key.slice(2), i = list.findIndex(x => x.id === id);
+    if (json == null) { if (i >= 0) list.splice(i, 1); return null; }
+    const x = JSON.parse(json);
+    if (i >= 0) list[i] = x; else list.push(x);
+    return JSON.stringify(x);
   }
 
   // ---------- Estadísticas ----------
@@ -98,17 +132,21 @@
   }
 
   window.STORE = {
-    get db() { return db; }, save, uid, holes, holeStats, clubStats, advice, DRILLS,
-    addRound(r) { r.id = uid(); db.rounds.push(r); save(); return r; },
+    get db() { return db; }, fresh, save, uid, holes, holeAt, courseN, blankHoles, cloudItems, cloudApply,
+    cloudDone() { db.rounds.sort(byDate); db.practice.sort(byDate); write(); },
+    cloudForget(key) { delete db.deleted[key]; write(); },
+    holeStats, clubStats, advice, DRILLS,
+    addRound(r) { r.id = uid(); db.rounds.push(r); db.rounds.sort(byDate); save(); return r; },
     updateRound() { save(); },
-    delRound(id) { db.rounds = db.rounds.filter(r => r.id !== id); db.shots = db.shots.filter(s => s.round !== id); save(); },
-    addPractice(p) { p.id = uid(); db.practice.push(p); save(); },
-    delPractice(id) { db.practice = db.practice.filter(p => p.id !== id); save(); },
+    delRound(id) { db.rounds = drop('r', db.rounds, r => r.id === id); db.shots = drop('s', db.shots, s => s.round === id); save(); },
+    addPractice(p) { p.id = uid(); db.practice.push(p); db.practice.sort(byDate); save(); },
+    delPractice(id) { db.practice = drop('p', db.practice, p => p.id === id); save(); },
     addShots(list) { list.forEach(s => { s.id = uid(); db.shots.push(s); }); save(); },
+    delShotRef(ref) { db.shots = drop('s', db.shots, s => s.ref === ref); save(); },
     editHole(n, patch) { db.holeEdits[n] = Object.assign(db.holeEdits[n] || {}, patch); save(); },
     resetHole(n) { delete db.holeEdits[n]; save(); },
-    exportJSON: () => JSON.stringify(db, null, 1),
-    importJSON(txt) { const d = JSON.parse(txt); if (!Array.isArray(d.rounds)) throw new Error('Archivo no válido'); db = Object.assign(blank(), d); save(); },
+    exportJSON: () => JSON.stringify(Object.assign({}, db, { deleted: undefined }), null, 1),
+    importJSON(txt) { const d = JSON.parse(txt); if (!Array.isArray(d.rounds)) throw new Error('Archivo no válido'); db = Object.assign(blank(), d, { deleted: {} }); save(); },
     // CSV de launch monitor o reloj: columnas con nombres tipo club/palo y carry/total/distancia (m o yd)
     importCSV(txt, unit) {
       const rows = txt.trim().split(/\r?\n/).map(l => l.split(/[;,\t]/).map(c => c.trim().replace(/^"|"$/g, '')));
@@ -122,10 +160,10 @@
     },
     seedDemo() {
       // Datos de ejemplo para ver la app funcionando
-      const H = holes(), rnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+      const rnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
       for (let i = 0; i < 6; i++) {
         const d = new Date(Date.now() - (6 - i) * 7 * 864e5);
-        const holesR = H.map(h => {
+        const holesR = blankHoles(1, i % 3 === 2 ? 18 : 9).map(h => {
           const gir = Math.random() < 0.28, r = Math.random(), putts = r < .2 ? 1 : r < .85 ? 2 : 3;
           const strokes = h.par + (gir ? putts - 2 : rnd(0, 2)) + (Math.random() < .12 ? 1 : 0);
           return { n: h.n, par: h.par, strokes: Math.max(strokes, 2), putts, gir, fairway: h.par >= 4 ? ['hit', 'left', 'right', 'right'][rnd(0, 3)] : null, pen: Math.random() < .1 ? 1 : 0, sand: Math.random() < .12 };
@@ -134,8 +172,8 @@
       }
       const clubs = { Driver: 190, 'Híbrido': 160, 'Hierro 7': 125, 'Hierro 9': 105, PW: 90, SW: 65 };
       Object.entries(clubs).forEach(([c, m]) => { for (let i = 0; i < 8; i++) db.shots.push({ id: uid(), club: c, dist: m + rnd(-15, 12), src: 'demo' }); });
-      ['putt', 'salida', 'hierros', 'putt'].forEach((a, i) => db.practice.push({ id: uid(), date: new Date(Date.now() - i * 5 * 864e5).toISOString(), area: a, min: 30 + i * 10, drill: '', tries: 20, ok: 9 + i, notes: '', demo: true }));
-      save();
+      ['putt', 'salida', 'hierros', 'putt'].forEach((a, i) => db.practice.unshift({ id: uid(), date: new Date(Date.now() - i * 5 * 864e5).toISOString(), area: a, min: 30 + i * 10, drill: '', tries: 20, ok: 9 + i, notes: '', demo: true }));
+      db.rounds.sort(byDate); db.practice.sort(byDate); save();
     },
     clearDemo() { db.rounds = db.rounds.filter(r => !r.demo); db.practice = db.practice.filter(p => !p.demo); db.shots = db.shots.filter(s => s.src !== 'demo'); save(); }
   };
